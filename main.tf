@@ -181,6 +181,92 @@ resource "aws_nat_gateway" "main" {
   }
 }
 
+data "aws_caller_identity" "current" {}
+
+# App object storage. Bucket names are global, so the account ID keeps this unique.
+resource "aws_s3_bucket" "app" {
+  bucket        = "learning-app-uploads-${data.aws_caller_identity.current.account_id}"
+  force_destroy = true
+
+  tags = {
+    Name = "learning-app-uploads"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "app" {
+  bucket = aws_s3_bucket.app.id
+
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "app" {
+  bucket = aws_s3_bucket.app.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+# Gateway endpoints inject an S3 prefix-list route into the attached route tables.
+# The app instance is in private compute, so this is the table that currently sends S3 traffic to NAT.
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = aws_vpc.main.id
+  service_name      = "com.amazonaws.${var.aws_region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = [aws_route_table.private_compute.id]
+
+  tags = {
+    Name = "s3-gateway-endpoint"
+  }
+}
+
+resource "aws_s3_bucket_policy" "app" {
+  bucket = aws_s3_bucket.app.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "DenyInsecureTransport"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource = [
+          aws_s3_bucket.app.arn,
+          "${aws_s3_bucket.app.arn}/*",
+        ]
+        Condition = {
+          Bool = {
+            "aws:SecureTransport" = "false"
+          }
+        }
+      },
+      {
+        Sid       = "AllowOnlyFromS3GatewayEndpoint"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource = [
+          aws_s3_bucket.app.arn,
+          "${aws_s3_bucket.app.arn}/*",
+        ]
+        Condition = {
+          StringNotEquals = {
+            "aws:SourceVpce" = aws_vpc_endpoint.s3.id
+          }
+        }
+      },
+    ]
+  })
+
+  depends_on = [aws_s3_bucket_public_access_block.app]
+}
+
 # ALB
 # Define ALB
 resource "aws_lb" "main" {
@@ -333,6 +419,64 @@ resource "aws_security_group" "rds" {
   }
 }
 
+# IAM role for the app instance. The SDK on EC2 reads temporary credentials from instance metadata,
+# so access keys do not belong in the app .env file.
+resource "aws_iam_role" "app" {
+  name = "express-app-s3-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Principal = {
+          Service = "ec2.amazonaws.com"
+        }
+        Action = "sts:AssumeRole"
+      },
+    ]
+  })
+
+  tags = {
+    Name = "express-app-s3-role"
+  }
+}
+
+resource "aws_iam_role_policy" "app_s3" {
+  name = "express-app-s3"
+  role = aws_iam_role.app.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "ListAppBucket"
+        Effect = "Allow"
+        Action = [
+          "s3:ListBucket",
+          "s3:GetBucketLocation",
+        ]
+        Resource = aws_s3_bucket.app.arn
+      },
+      {
+        Sid    = "ReadWriteDeleteAppObjects"
+        Effect = "Allow"
+        Action = [
+          "s3:GetObject",
+          "s3:PutObject",
+          "s3:DeleteObject",
+        ]
+        Resource = "${aws_s3_bucket.app.arn}/*"
+      },
+    ]
+  })
+}
+
+resource "aws_iam_instance_profile" "app" {
+  name = "express-app-profile"
+  role = aws_iam_role.app.name
+}
+
 # --- Bastion in public subnet, app EC2 in private compute ---
 resource "aws_key_pair" "learning" {
   key_name   = "learning-key"
@@ -369,6 +513,7 @@ resource "aws_instance" "app" {
   subnet_id              = aws_subnet.private_compute_a.id
   vpc_security_group_ids = [aws_security_group.ec2.id]
   key_name               = aws_key_pair.learning.key_name
+  iam_instance_profile   = aws_iam_instance_profile.app.name
 
   lifecycle {
     ignore_changes = [associate_public_ip_address]
@@ -437,4 +582,12 @@ output "app_private_ip" {
 
 output "rds_endpoint" {
   value = aws_db_instance.postgres.address
+}
+
+output "s3_bucket_name" {
+  value = aws_s3_bucket.app.bucket
+}
+
+output "s3_vpc_endpoint_id" {
+  value = aws_vpc_endpoint.s3.id
 }
