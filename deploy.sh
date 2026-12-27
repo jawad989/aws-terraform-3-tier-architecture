@@ -7,7 +7,6 @@ SSH_KEY="${HOME}/.ssh/id_ed25519"
 SSH_USER="ubuntu"
 REMOTE_APP_DIR="/home/ubuntu/app"
 REMOTE_NODE_DIR="/home/ubuntu/node"
-SSH_BASE_OPTS=(-i "${SSH_KEY}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new)
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -39,61 +38,65 @@ tf_output() {
   printf '%s' "${value}"
 }
 
-wait_for_ssh() {
-  local label="$1"
-  shift
+ssm_ssh_opts() {
+  local instance_id="$1"
+  SSM_SSH_OPTS=(
+    -i "${SSH_KEY}"
+    -o IdentitiesOnly=yes
+    -o StrictHostKeyChecking=accept-new
+    -o "ProxyCommand=aws ssm start-session --target ${instance_id} --document-name AWS-StartSSHSession --parameters portNumber=%p --region ${AWS_REGION}"
+  )
+}
+
+wait_for_ssm() {
+  local instance_id="$1"
   local attempt
-  for attempt in $(seq 1 30); do
-    if ssh "$@" -o ConnectTimeout=5 "echo ssh-ready" >/dev/null 2>&1; then
+  local ping_status
+  for attempt in $(seq 1 36); do
+    ping_status="$(aws ssm describe-instance-information \
+      --region "${AWS_REGION}" \
+      --filters "Key=InstanceIds,Values=${instance_id}" \
+      --query "InstanceInformationList[0].PingStatus" \
+      --output text 2>/dev/null || true)"
+    if [[ "${ping_status}" == "Online" ]]; then
       return 0
     fi
-    echo "Waiting for SSH on ${label} (${attempt}/30)..."
+    echo "Waiting for SSM on ${instance_id} (${attempt}/36)..."
     sleep 5
   done
-  echo "SSH did not become ready on ${label}" >&2
+  echo "SSM did not become ready on ${instance_id}" >&2
   exit 1
 }
 
-require_cmd terraform
-require_cmd ssh
-require_cmd scp
-require_cmd curl
-
-if [[ ! -f "${SSH_KEY}" ]]; then
-  echo "SSH private key not found: ${SSH_KEY}" >&2
+wait_for_ssh() {
+  local instance_id="$1"
+  local attempt
+  ssm_ssh_opts "${instance_id}"
+  for attempt in $(seq 1 30); do
+    if ssh "${SSM_SSH_OPTS[@]}" -o ConnectTimeout=10 "${SSH_USER}@${instance_id}" "echo ssh-ready" >/dev/null 2>&1; then
+      return 0
+    fi
+    echo "Waiting for SSH over SSM on ${instance_id} (${attempt}/30)..."
+    sleep 5
+  done
+  echo "SSH over SSM did not become ready on ${instance_id}" >&2
   exit 1
-fi
+}
 
-if [[ ! -f "${APP_DIR}/package.json" || ! -f "${APP_DIR}/server.js" ]]; then
-  echo "Express app files are missing in ${APP_DIR}" >&2
-  exit 1
-fi
+deploy_instance() {
+  local instance_id="$1"
+  ssm_ssh_opts "${instance_id}"
 
-ALB_DNS="$(tf_output alb_dns_name)"
-BASTION_IP="$(tf_output bastion_public_ip)"
-APP_IP="$(tf_output app_private_ip)"
-RDS_HOST="$(tf_output rds_endpoint)"
-DB_PASSWORD="$(read_tfvar db_password)"
+  echo "Deploying to ${instance_id}..."
+  ssh "${SSM_SSH_OPTS[@]}" "${SSH_USER}@${instance_id}" "mkdir -p '${REMOTE_APP_DIR}' '${REMOTE_NODE_DIR}'"
 
-SSH_OPTS=("${SSH_BASE_OPTS[@]}" -J "${SSH_USER}@${BASTION_IP}")
-APP_SSH=("${SSH_USER}@${APP_IP}")
+  scp "${SSM_SSH_OPTS[@]}" \
+    "${APP_DIR}/package.json" \
+    "${APP_DIR}/package-lock.json" \
+    "${APP_DIR}/server.js" \
+    "${SSH_USER}@${instance_id}:${REMOTE_APP_DIR}/"
 
-echo "Bastion: ${BASTION_IP}"
-echo "App private IP: ${APP_IP}"
-echo "ALB: ${ALB_DNS}"
-
-wait_for_ssh "bastion ${BASTION_IP}" "${SSH_BASE_OPTS[@]}" "${SSH_USER}@${BASTION_IP}"
-wait_for_ssh "app ${APP_IP} via bastion" "${SSH_OPTS[@]}" "${APP_SSH[@]}"
-
-ssh "${SSH_OPTS[@]}" "${APP_SSH[@]}" "mkdir -p '${REMOTE_APP_DIR}' '${REMOTE_NODE_DIR}'"
-
-scp "${SSH_OPTS[@]}" \
-  "${APP_DIR}/package.json" \
-  "${APP_DIR}/package-lock.json" \
-  "${APP_DIR}/server.js" \
-  "${SSH_USER}@${APP_IP}:${REMOTE_APP_DIR}/"
-
-ssh "${SSH_OPTS[@]}" "${APP_SSH[@]}" bash -s <<EOF
+  ssh "${SSM_SSH_OPTS[@]}" "${SSH_USER}@${instance_id}" bash -s <<EOF
 set -euo pipefail
 
 echo "Checking outbound internet through the NAT gateway..."
@@ -172,6 +175,43 @@ fi
 
 echo "Server started with PID \$(cat "${REMOTE_APP_DIR}/server.pid")"
 EOF
+}
+
+require_cmd terraform
+require_cmd aws
+require_cmd session-manager-plugin
+require_cmd ssh
+require_cmd scp
+require_cmd curl
+
+if [[ ! -f "${SSH_KEY}" ]]; then
+  echo "SSH private key not found: ${SSH_KEY}" >&2
+  exit 1
+fi
+
+if [[ ! -f "${APP_DIR}/package.json" || ! -f "${APP_DIR}/server.js" ]]; then
+  echo "Express app files are missing in ${APP_DIR}" >&2
+  exit 1
+fi
+
+AWS_REGION="$(read_tfvar aws_region)"
+ALB_DNS="$(tf_output alb_dns_name)"
+APP_ID="$(tf_output app_instance_id)"
+APP2_ID="$(tf_output app2_instance_id)"
+RDS_HOST="$(tf_output rds_endpoint)"
+DB_PASSWORD="$(read_tfvar db_password)"
+
+echo "App instance: ${APP_ID}"
+echo "App instance 2: ${APP2_ID}"
+echo "ALB: ${ALB_DNS}"
+
+wait_for_ssm "${APP_ID}"
+wait_for_ssm "${APP2_ID}"
+wait_for_ssh "${APP_ID}"
+wait_for_ssh "${APP2_ID}"
+
+deploy_instance "${APP_ID}"
+deploy_instance "${APP2_ID}"
 
 echo
 echo "Waiting for the ALB target to become healthy..."
@@ -180,7 +220,7 @@ for attempt in $(seq 1 50); do
     break
   fi
   if [[ "${attempt}" -eq 50 ]]; then
-    echo "App health check through the ALB failed. Inspect ${REMOTE_APP_DIR}/server.log on the instance." >&2
+    echo "App health check through the ALB failed. Inspect ${REMOTE_APP_DIR}/server.log on the instances." >&2
     exit 1
   fi
   sleep 3

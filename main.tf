@@ -1,7 +1,5 @@
 provider "aws" {
-  region     = var.aws_region
-  access_key = var.aws_access_key
-  secret_key = var.aws_secret_key
+  region = var.aws_region
 }
 
 # VPC
@@ -47,16 +45,16 @@ resource "aws_subnet" "private_compute_a" {
   }
 }
 
-#
-# resource "aws_subnet" "private_compute_b" {
-#   vpc_id            = aws_vpc.main.id
-#   cidr_block        = "10.0.4.0/24"
-#   availability_zone = "${var.aws_region}b"
 
-#   tags = {
-#     Name = "private-compute-b subnet"
-#   }
-# }
+resource "aws_subnet" "private_compute_b" {
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = "10.0.4.0/24"
+  availability_zone = "${var.aws_region}b"
+
+  tags = {
+    Name = "private-compute-b subnet"
+  }
+}
 
 resource "aws_subnet" "private_data_a" {
   vpc_id            = aws_vpc.main.id
@@ -118,7 +116,7 @@ resource "aws_route_table_association" "public" {
 resource "aws_route_table_association" "private_compute" {
   for_each = {
     a = aws_subnet.private_compute_a.id
-    # b = aws_subnet.private_compute_b.id
+    b = aws_subnet.private_compute_b.id
   }
 
   subnet_id      = each.value
@@ -315,6 +313,13 @@ resource "aws_lb_target_group_attachment" "app" {
   port             = 3000
 }
 
+#attach the 2nd ec2 to the alb
+resource "aws_lb_target_group_attachment" "app2" {
+  target_group_arn = aws_lb_target_group.main.arn
+  target_id        = aws_instance.app2.id
+  port             = 3000
+}
+
 # Security Groups
 resource "aws_security_group" "alb" {
   name        = "alb-sg"
@@ -340,33 +345,9 @@ resource "aws_security_group" "alb" {
   }
 }
 
-resource "aws_security_group" "bastion" {
-  name        = "bastion-sg"
-  description = "Allow SSH from my IP to the bastion"
-  vpc_id      = aws_vpc.main.id
-
-  ingress {
-    from_port   = 22
-    to_port     = 22
-    protocol    = "tcp"
-    cidr_blocks = [var.my_ip]
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  tags = {
-    Name = "bastion-sg"
-  }
-}
-
 resource "aws_security_group" "ec2" {
   name        = "ec2-sg"
-  description = "Allow Express port 3000 from ALB and SSH from the bastion"
+  description = "Allow Express port 3000 from ALB"
   vpc_id      = aws_vpc.main.id
 
   ingress {
@@ -374,13 +355,6 @@ resource "aws_security_group" "ec2" {
     to_port         = 3000
     protocol        = "tcp"
     security_groups = [aws_security_group.alb.id]
-  }
-
-  ingress {
-    from_port       = 22
-    to_port         = 22
-    protocol        = "tcp"
-    security_groups = [aws_security_group.bastion.id]
   }
 
   egress {
@@ -419,8 +393,8 @@ resource "aws_security_group" "rds" {
   }
 }
 
-# IAM role for the app instance. The SDK on EC2 reads temporary credentials from instance metadata,
-# so access keys do not belong in the app .env file.
+# IAM role for the app instances. The SDK on EC2 reads temporary credentials from instance metadata,
+# so access keys do not belong in the app .env file. SSM uses the same role to register the instances.
 resource "aws_iam_role" "app" {
   name = "express-app-s3-role"
 
@@ -472,12 +446,17 @@ resource "aws_iam_role_policy" "app_s3" {
   })
 }
 
+resource "aws_iam_role_policy_attachment" "app_ssm" {
+  role       = aws_iam_role.app.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
 resource "aws_iam_instance_profile" "app" {
   name = "express-app-profile"
   role = aws_iam_role.app.name
 }
 
-# --- Bastion in public subnet, app EC2 in private compute ---
+# --- App EC2 in private compute, reached with SSM Session Manager ---
 resource "aws_key_pair" "learning" {
   key_name   = "learning-key"
   public_key = file(pathexpand("~/.ssh/id_ed25519.pub"))
@@ -494,19 +473,6 @@ data "aws_ami" "ubuntu" {
   owners = ["099720109477"] # Canonical
 }
 
-resource "aws_instance" "bastion" {
-  ami                         = data.aws_ami.ubuntu.id
-  instance_type               = "t3.micro"
-  subnet_id                   = aws_subnet.public_a.id
-  vpc_security_group_ids      = [aws_security_group.bastion.id]
-  key_name                    = aws_key_pair.learning.key_name
-  associate_public_ip_address = true
-
-  tags = {
-    Name = "bastion"
-  }
-}
-
 resource "aws_instance" "app" {
   ami                    = data.aws_ami.ubuntu.id
   instance_type          = "t3.micro"
@@ -521,6 +487,24 @@ resource "aws_instance" "app" {
 
   tags = {
     Name = "express-api"
+  }
+}
+
+# 2nd ec2 definition because aws places ec2 compute physically in the availability zone
+resource "aws_instance" "app2" {
+  ami                    = data.aws_ami.ubuntu.id
+  instance_type          = "t3.micro"
+  subnet_id              = aws_subnet.private_compute_b.id
+  vpc_security_group_ids = [aws_security_group.ec2.id]
+  key_name               = aws_key_pair.learning.key_name
+  iam_instance_profile   = aws_iam_instance_profile.app.name
+
+  lifecycle {
+    ignore_changes = [associate_public_ip_address]
+  }
+
+  tags = {
+    Name = "express-api-2"
   }
 }
 
@@ -572,12 +556,20 @@ output "alb_dns_name" {
   value = aws_lb.main.dns_name
 }
 
-output "bastion_public_ip" {
-  value = aws_instance.bastion.public_ip
+output "app_instance_id" {
+  value = aws_instance.app.id
+}
+
+output "app2_instance_id" {
+  value = aws_instance.app2.id
 }
 
 output "app_private_ip" {
   value = aws_instance.app.private_ip
+}
+
+output "app2_private_ip" {
+  value = aws_instance.app2.private_ip
 }
 
 output "rds_endpoint" {
