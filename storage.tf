@@ -51,7 +51,7 @@ resource "aws_s3_bucket_policy" "app" {
         }
       },
       {
-        Sid       = "AllowOnlyFromS3GatewayEndpoint"
+        Sid       = "AllowAppRoleOnlyFromS3GatewayEndpoint"
         Effect    = "Deny"
         Principal = "*"
         Action    = "s3:*"
@@ -62,6 +62,13 @@ resource "aws_s3_bucket_policy" "app" {
         Condition = {
           StringNotEquals = {
             "aws:SourceVpce" = aws_vpc_endpoint.s3.id
+          }
+          ArnLike = {
+            "aws:PrincipalArn" = [
+              aws_iam_role.app.arn,
+              "${aws_iam_role.app.arn}/*",
+              "arn:aws:sts::${data.aws_caller_identity.current.account_id}:assumed-role/${aws_iam_role.app.name}/*",
+            ]
           }
         }
       },

@@ -62,7 +62,7 @@ resource "aws_subnet" "private_data_a" {
   }
 }
 
-# Required by RDS aws_db_subnet_group (2+ AZs), even for Single-AZ DB
+# Second AZ for the RDS subnet group and Multi-AZ standby
 resource "aws_subnet" "private_data_b" {
   vpc_id            = aws_vpc.main.id
   cidr_block        = "10.0.6.0/24"
@@ -86,7 +86,15 @@ resource "aws_route_table" "private_compute" {
   vpc_id = aws_vpc.main.id
 
   tags = {
-    Name = "private-compute-rt"
+    Name = "private-compute-a-rt"
+  }
+}
+
+resource "aws_route_table" "private_compute_b" {
+  vpc_id = aws_vpc.main.id
+
+  tags = {
+    Name = "private-compute-b-rt"
   }
 }
 
@@ -110,13 +118,13 @@ resource "aws_route_table_association" "public" {
 }
 
 resource "aws_route_table_association" "private_compute" {
-  for_each = {
-    a = aws_subnet.private_compute_a.id
-    b = aws_subnet.private_compute_b.id
-  }
-
-  subnet_id      = each.value
+  subnet_id      = aws_subnet.private_compute_a.id
   route_table_id = aws_route_table.private_compute.id
+}
+
+resource "aws_route_table_association" "private_compute_b" {
+  subnet_id      = aws_subnet.private_compute_b.id
+  route_table_id = aws_route_table.private_compute_b.id
 }
 
 resource "aws_route_table_association" "private_data" {
@@ -146,7 +154,7 @@ resource "aws_route" "public_internet_access" {
   depends_on             = [aws_internet_gateway.main]
 }
 
-# Private compute reaches the internet through the NAT gateway
+# Each private compute AZ reaches the internet through the NAT gateway in the same AZ
 resource "aws_route" "private_compute_internet_access" {
   route_table_id         = aws_route_table.private_compute.id
   destination_cidr_block = "0.0.0.0/0"
@@ -154,34 +162,63 @@ resource "aws_route" "private_compute_internet_access" {
   depends_on             = [aws_nat_gateway.main]
 }
 
-# NAT Gateway Elastic IP
+resource "aws_route" "private_compute_b_internet_access" {
+  route_table_id         = aws_route_table.private_compute_b.id
+  destination_cidr_block = "0.0.0.0/0"
+  nat_gateway_id         = aws_nat_gateway.b.id
+  depends_on             = [aws_nat_gateway.b]
+}
+
+# NAT Gateway Elastic IPs
 resource "aws_eip" "nat" {
   domain     = "vpc"
   depends_on = [aws_internet_gateway.main]
 
   tags = {
-    Name = "nat-eip"
+    Name = "nat-eip-a"
   }
 }
 
-# NAT Gateway
+resource "aws_eip" "nat_b" {
+  domain     = "vpc"
+  depends_on = [aws_internet_gateway.main]
+
+  tags = {
+    Name = "nat-eip-b"
+  }
+}
+
+# NAT Gateways
 resource "aws_nat_gateway" "main" {
   allocation_id = aws_eip.nat.id
   subnet_id     = aws_subnet.public_a.id
   depends_on    = [aws_internet_gateway.main]
 
   tags = {
-    Name = "nat-gateway"
+    Name = "nat-gateway-a"
+  }
+}
+
+resource "aws_nat_gateway" "b" {
+  allocation_id = aws_eip.nat_b.id
+  subnet_id     = aws_subnet.public_b.id
+  depends_on    = [aws_internet_gateway.main]
+
+  tags = {
+    Name = "nat-gateway-b"
   }
 }
 
 # Gateway endpoints inject an S3 prefix-list route into the attached route tables.
-# The app instance is in private compute, so this is the table that currently sends S3 traffic to NAT.
+# Both private compute tables need this route so app instances reach S3 without NAT.
 resource "aws_vpc_endpoint" "s3" {
   vpc_id            = aws_vpc.main.id
   service_name      = "com.amazonaws.${var.aws_region}.s3"
   vpc_endpoint_type = "Gateway"
-  route_table_ids   = [aws_route_table.private_compute.id]
+  route_table_ids = [
+    aws_route_table.private_compute.id,
+    aws_route_table.private_compute_b.id,
+  ]
 
   tags = {
     Name = "s3-gateway-endpoint"

@@ -1,6 +1,6 @@
 # AWS 3-tier architecture: ALB, private EC2, and RDS
 
-Terraform stack for a small learning architecture on AWS. Public traffic enters an Application Load Balancer, the Express API runs on private EC2 instances, and PostgreSQL runs on a private RDS instance. Operators reach the private API instances with AWS Systems Manager Session Manager, including from the AWS Toolkit. The private API reaches the internet through a NAT gateway.
+Terraform stack for a small learning architecture on AWS. Public traffic enters an Application Load Balancer, the Express API runs on private EC2 instances, and PostgreSQL runs on a private Multi-AZ RDS instance. Operators reach the private API instances with AWS Systems Manager Session Manager, including from the AWS Toolkit. Each private API instance reaches the internet through the NAT gateway in the same Availability Zone.
 
 ![Architecture diagram](docs/architecture.jpg)
 
@@ -10,20 +10,20 @@ Terraform stack for a small learning architecture on AWS. Public traffic enters 
 2. The ALB forwards to the Express API on port `3000`. The target group health check is `GET /health`.
 3. The API queries RDS PostgreSQL on port `5432`.
 4. Operators open an SSM session to a private API instance from the AWS Toolkit, the AWS console, or the AWS CLI.
-5. The private API downloads Node.js and OS packages through the NAT gateway in public subnet A. The SSM agent uses that same outbound path to register with Systems Manager.
+5. The private API downloads Node.js and OS packages through the NAT gateway in the same Availability Zone. The SSM agent uses that same outbound path to register with Systems Manager. App access to the S3 bucket uses the S3 gateway endpoint on both private compute route tables.
 
 ## Network layout
 
 | Tier | Subnet | CIDR | AZ | Resources |
 | --- | --- | --- | --- | --- |
 | Public | `public-a` | `10.0.1.0/24` | `a` | ALB, NAT gateway |
-| Public | `public-b` | `10.0.2.0/24` | `b` | ALB (second public subnet required) |
+| Public | `public-b` | `10.0.2.0/24` | `b` | ALB, NAT gateway |
 | Compute | `private-compute-a` | `10.0.3.0/24` | `a` | Express API EC2 |
 | Compute | `private-compute-b` | `10.0.4.0/24` | `b` | Express API EC2 |
-| Data | `private-data-a` | `10.0.5.0/24` | `a` | RDS PostgreSQL |
-| Data | `private-data-b` | `10.0.6.0/24` | `b` | RDS subnet group only |
+| Data | `private-data-a` | `10.0.5.0/24` | `a` | RDS PostgreSQL primary or standby |
+| Data | `private-data-b` | `10.0.6.0/24` | `b` | RDS PostgreSQL primary or standby |
 
-The VPC CIDR is `10.0.0.0/16`. Public subnets route `0.0.0.0/0` to the internet gateway. The private compute subnets route `0.0.0.0/0` to the NAT gateway. RDS stays unreachable from the internet (`publicly_accessible = false`, Single-AZ).
+The VPC CIDR is `10.0.0.0/16`. Public subnets share one route table and send `0.0.0.0/0` to the internet gateway. Each private compute subnet has its own route table and sends `0.0.0.0/0` to the NAT gateway in the same AZ. Both data subnets share one route table with no internet default route. RDS stays unreachable from the internet (`publicly_accessible = false`, Multi-AZ). AWS assigns private IPs.
 
 ## Security groups
 
@@ -37,11 +37,12 @@ The API instances have no inbound SSH rule. Session Manager connects through the
 
 ## What Terraform creates
 
-- VPC, subnets, route tables, internet gateway, and NAT gateway with an Elastic IP
+- VPC, subnets, per-AZ compute route tables, internet gateway, and a NAT gateway with an Elastic IP in each public subnet
 - Internet-facing Application Load Balancer, HTTP listener, and target group
 - Ubuntu 24.04 Express API instances (`t3.micro`) with an instance profile for S3 and SSM
 - SSH key pair imported from `~/.ssh/id_ed25519.pub` for Session Manager SSH and `deploy.sh`
-- RDS PostgreSQL 16 (`db.t3.micro`, 20 GB, encrypted storage)
+- RDS PostgreSQL 16 (`db.t3.micro`, 20 GB, encrypted storage, Multi-AZ)
+- Private S3 bucket reached from the app subnets through a gateway VPC endpoint
 
 Terraform outputs:
 
