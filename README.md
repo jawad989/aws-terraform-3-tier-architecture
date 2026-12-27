@@ -157,7 +157,15 @@ RDS is created with `skip_final_snapshot = true`, so destroy does not keep a fin
 
 ```text
 .
-├── main.tf                  # VPC, ALB, EC2, RDS, security groups
+├── provider.tf              # AWS provider
+├── network.tf               # VPC, subnets, routing, NAT, S3 gateway endpoint
+├── security.tf              # ALB, EC2, and RDS security groups
+├── alb.tf                   # Application Load Balancer
+├── iam.tf                   # App instance role and profile
+├── compute.tf               # Key pair and Express API instances
+├── storage.tf               # S3 bucket
+├── database.tf              # RDS PostgreSQL
+├── outputs.tf
 ├── variables.tf
 ├── terraform.tf
 ├── terraform.tfvars.example
