@@ -2,7 +2,7 @@
 
 Terraform stack for a small learning architecture on AWS. Public traffic enters an Application Load Balancer, the Express API runs on private EC2 instances, and PostgreSQL runs on a private Multi-AZ RDS instance. Operators reach the private API instances with AWS Systems Manager Session Manager, including from the AWS Toolkit. Each private API instance reaches the internet through the NAT gateway in the same Availability Zone.
 
-![Architecture diagram](docs/architecture.jpg)
+![Architecture diagram](docs/architecture.png)
 
 ## Traffic flow
 
@@ -171,7 +171,7 @@ RDS is created with `skip_final_snapshot = true`, so destroy does not keep a fin
 ├── terraform.tf
 ├── terraform.tfvars.example
 ├── deploy.sh                # Copy and start the API over SSM
-├── docs/architecture.jpg
+├── docs/architecture.png
 └── app/
     ├── server.js
     ├── package.json
